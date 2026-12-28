@@ -1,0 +1,28 @@
+{
+  "name": "playtest",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@12.31.0",
+  "type": "module",
+  "bin": {
+    "playtest": "src/cli.ts"
+  },
+  "engines": {
+    "node": ">=24.19.0",
+    "pnpm": ">=12"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "check": "tsc"
+  },
+  "dependencies": {
+    "fflate": "0.8.4",
+    "mcpfabric-mcp-server": "1.2.0",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "7.1.2"
+  }
+}
