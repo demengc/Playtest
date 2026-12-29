@@ -155,8 +155,6 @@ function readiness(fd: number, signals: string[], plugins: Start['plugins']) {
 function consoleHandler(token: string, pid: number, stdin: NodeJS.WritableStream, fd: number, check: ReturnType<typeof readiness>) {
   let stopping = false
   return (socket: Socket) => {
-    socket.on('error', () => {})
-    socket.setTimeout(5000, () => socket.destroy())
     socket.write(token + ' ' + pid + '\n')
     const input = createInterface({ input: socket })
     input.on('error', () => socket.destroy())
@@ -199,7 +197,15 @@ async function supervise({ s, java, token, ready, plugins, deadline }: Start) {
     dir: s.dir, supervisor: process.pid, token, ...state,
   })
   const path = socketPath(token, s.dir, process.pid)
-  const server = createServer()
+  // A status poll can connect as soon as the spawning record becomes visible.
+  const handler = Promise.withResolvers<ReturnType<typeof consoleHandler> | undefined>()
+  const server = createServer(async socket => {
+    socket.on('error', () => {})
+    socket.setTimeout(5000, () => socket.destroy())
+    const handle = await handler.promise
+    if (!handle) socket.destroy()
+    else if (!socket.destroyed) handle(socket)
+  })
   let fd: number | undefined
   let created = false
   let exited: Promise<string> | undefined
@@ -225,7 +231,7 @@ async function supervise({ s, java, token, ready, plugins, deadline }: Start) {
     })
     child.stdin?.on('error', () => {})
     if (child.pid) {
-      server.on('connection', consoleHandler(token, child.pid, child.stdin!, fd, check))
+      handler.resolve(consoleHandler(token, child.pid, child.stdin!, fd, check))
       await record({ phase: 'live', pid: child.pid })
     }
   } catch (error) {
@@ -236,6 +242,8 @@ async function supervise({ s, java, token, ready, plugins, deadline }: Start) {
   try {
     await record({ phase: 'stopped', reason })
   } finally {
+    // On spawn failure, publish the reason before disconnecting early polls.
+    handler.resolve(undefined)
     server.close()
     if (created) rmdirSync(dirname(path))
     if (fd !== undefined) closeSync(fd)

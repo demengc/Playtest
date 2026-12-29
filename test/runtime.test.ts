@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
 import { remaining, writeJson, type Machine, type Session } from '../src/core.ts'
 import { initializeRuntime, consoleCommand, launch, logs, status, stop } from '../src/runtime.ts'
 import { logPath, socketPath } from '../src/supervisor.ts'
@@ -91,6 +92,33 @@ async function fixture(t: TestContext, mode = 'normal') {
   return { s, m }
 }
 
+test('a status poll accepted before Java spawns observes the launch outcome', async t => {
+  const { s, m } = await fixture(t)
+  const hook = join(s.dir, 'pause-spawn.mjs')
+  // Hold the supervisor at the first runtime rename until it accepts the poll.
+  await writeFile(hook, `
+    import { subscribe } from 'node:diagnostics_channel'
+    import fs from 'node:fs/promises'
+    import { syncBuiltinESMExports } from 'node:module'
+    const connected = Promise.withResolvers()
+    subscribe('net.server.socket', () => connected.resolve())
+    const rename = fs.rename
+    fs.rename = async (from, to) => {
+      await rename(from, to)
+      await connected.promise
+    }
+    syncBuiltinESMExports()
+  `)
+  const options = process.env.NODE_OPTIONS
+  t.after(() => {
+    if (options === undefined) delete process.env.NODE_OPTIONS
+    else process.env.NODE_OPTIONS = options
+  })
+  process.env.NODE_OPTIONS = '--import=' + pathToFileURL(hook)
+  await assert.rejects(launch({ ...m, java: join(s.dir, 'missing') }, s, ready, deadline()), { code: 1 })
+  assert.equal((await launch(m, s, ready, deadline())).state, 'running')
+})
+
 test('matches fresh clean output across reads, retaining byte offsets in the raw append log', async t => {
   const { s, m } = await fixture(t)
   const start = await launch(m, s, ready, deadline())
@@ -172,7 +200,6 @@ test('a configured plugin disabling invalidates readiness even after launch', as
 
 test('reports launch failures, including plugins failing before Done', async t => {
   const { s, m } = await fixture(t, 'exit')
-  await assert.rejects(launch({ ...m, java: join(s.dir, 'missing') }, s, ready, deadline()), { code: 1 })
   await assert.rejects(launch(m, s, ready, deadline()), /code 7/)
   await writeFile(join(s.server, 'mode'), 'broken')
   await assert.rejects(launch(m, s, ready, deadline()), /Error occurred while enabling MyPlugin/)
