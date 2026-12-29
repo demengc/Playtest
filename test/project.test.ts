@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { zipSync } from 'fflate'
+import { triggerTimeout, withTimeoutMarker } from './paper-fixture.ts'
 import { digest, remaining, type Machine, type Session } from '../src/core.ts'
 import { install, project, stage, verifyInstalled } from '../src/project.ts'
 
@@ -84,8 +85,9 @@ test('failed or timed out builds never deploy an existing artifact', async t => 
   const wrapper = join(root, 'gradlew')
   await writeFile(wrapper, '#!/bin/sh\nexit 17\n')
   await assert.rejects(run(), { code: 1, message: /17/ })
-  await writeFile(wrapper, '#!/bin/sh\nsleep 10\n')
-  await assert.rejects(run(Date.now() + 100), { code: 4 })
+  await writeFile(wrapper, `#!/bin/sh\n${triggerTimeout}\n`)
+  await assert.rejects(withTimeoutMarker(wrapper, run), { code: 4, message: /Build timed out/ })
+  assert.equal(await readFile(wrapper + '.timeout', 'utf8'), 'running\n')
   await rm(wrapper)
   await assert.rejects(run(), { code: 1, message: /gradlew/ })
 })
@@ -99,30 +101,29 @@ if [ ! -f started ]; then
   touch started
   while [ ! -f release ] && [ -f started ]; do sleep 0.02; done
   echo stale > target/Demo-1.jar
-  touch finished
   exit 1
 fi
+test "$(cat target/Demo-1.jar)" = stale || exit 2
 cp fresh target/Demo-1.jar
 `)
   const cli = spawn(process.execPath, [
     fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'start', '--project', root, '--session', 'orphan', '--timeout', '10',
-  ], { stdio: 'ignore', env: { ...process.env, PLAYTEST_HOME: m.home, PLAYTEST_EULA: 'true', PLAYTEST_CLIENT: '' } })
+  ], { stdio: 'ignore', env: { PATH: process.env.PATH, PLAYTEST_HOME: m.home, PLAYTEST_EULA: 'true' } })
   const exit = once(cli, 'exit')
   const deadline = Date.now() + 5000
-  async function waitFor(marker: string) {
-    while (!(await readdir(root)).includes(marker)) {
+  try {
+    while (!(await readdir(root)).includes('started')) {
+      assert.equal(cli.exitCode, null, 'CLI exited before the build started')
       remaining(deadline)
       await sleep(20)
     }
-  }
-  try {
-    await waitFor('started')
     cli.kill('SIGKILL')
     assert.deepEqual(await exit, [null, 'SIGKILL'])
     await assert.rejects(run(Date.now() + 500), { code: 4, message: /waiting for lock/ })
   } finally {
     await writeFile(join(root, 'release'), '')
-    await waitFor('finished')
+    if (cli.exitCode === null && cli.signalCode === null) cli.kill('SIGKILL')
+    await exit
   }
   assert.equal((await run())[0].version, '2')
   assert.deepEqual(await readFile(file), fresh)
@@ -142,7 +143,7 @@ test('artifact must resolve to one real project JAR', async t => {
 })
 
 test('rejects invalid descriptors and missing Bukkit or Paper dependencies before installation', async t => {
-  const { file, plugins, run } = await fixture(t)
+  const { s, file, plugins, run } = await fixture(t)
   await mkdir(plugins, { recursive: true })
   const live = join(plugins, 'Demo.jar')
   await writeFile(live, 'live')
@@ -157,12 +158,14 @@ test('rejects invalid descriptors and missing Bukkit or Paper dependencies befor
   await assert.rejects(run(), { code: 2, message: /requires Required/ })
   await writeFile(file, jar('name: Demo\nversion: 1\ndependencies:\n  bootstrap:\n    Loader: {}', 'paper-plugin.yml'))
   await assert.rejects(run(), { code: 2, message: /requires Loader/ })
+  await assert.rejects(readdir(join(s.dir, 'staged')), { code: 'ENOENT' })
   assert.equal(await readFile(live, 'utf8'), 'live')
 })
 
 test('checks cached dependencies transitively and installs private copies while preserving data', async t => {
   const { s, m, file, manifest, run, plugins } = await fixture(t)
-  const main = jar('name: Demo\nversion: 1\ndepend: [Library]\nsoftdepend: [Absent]')
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected dependency download'))
+  const main = jar('name: Demo\nversion: 1\ndepend: [Library, Alias]\nsoftdepend: [Absent]')
   await writeFile(file, main)
   await mkdir(join(m.cache, 'downloads'), { recursive: true })
   async function dependency(bytes: Buffer) {
@@ -174,15 +177,16 @@ test('checks cached dependencies transitively and installs private copies while 
   }
   await dependency(jar('name: Other\nversion: 1'))
   await assert.rejects(run(), /Invalid JAR for Library/)
-  await dependency(jar('name: Library\nversion: 1\ndepend: [Missing]'))
+  await dependency(jar('name: Library\nversion: 1\nprovides: [Alias]\ndepend: [Missing]'))
   await assert.rejects(run(), /Library requires Missing/)
-  const library = jar('name: Library\nversion: 2\ndependencies:\n  server:\n    Optional: { required: false }', 'paper-plugin.yml')
+  const library = jar('name: Library\nversion: 2\nprovides: [Alias]\ndependencies:\n  server:\n    Optional: { required: false }', 'paper-plugin.yml')
   const cached = await dependency(library)
   await mkdir(join(plugins, 'Demo'), { recursive: true })
   await writeFile(join(plugins, 'Demo', 'data.jar'), 'keep')
   await writeFile(join(plugins, 'settings.yml'), 'keep')
   for (const old of ['Demo.jar', 'Demo-old.jar', 'Unused.JAR']) await writeFile(join(plugins, old), 'old')
   const release = await run()
+  assert.equal(fetch.mock.callCount(), 0)
   assert.deepEqual(release, [
     { name: 'Demo', version: '1', sha256: digest(main) },
     { name: 'Library', version: '2', sha256: digest(library) },
@@ -196,6 +200,10 @@ test('checks cached dependencies transitively and installs private copies while 
   assert.deepEqual(await readFile(join(plugins, 'Library.jar')), library)
   assert.equal(await readFile(join(plugins, 'Demo', 'data.jar'), 'utf8'), 'keep')
   await verifyInstalled(s, release)
+  const extra = join(plugins, 'Extra.JAR')
+  await writeFile(extra, library)
+  await assert.rejects(verifyInstalled(s, release), { code: 3 })
+  await rm(extra)
   await writeFile(join(plugins, 'Library.jar'), 'mutated')
   await assert.rejects(verifyInstalled(s, release), { code: 3 })
   await rm(join(plugins, 'Library.jar'))

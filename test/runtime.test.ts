@@ -13,8 +13,9 @@ import { initializeRuntime, consoleCommand, launch, logs, status, stop } from '.
 import { logPath, socketPath } from '../src/supervisor.ts'
 
 const fake = String.raw`#!/usr/bin/env node
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
+import { setTimeout as sleep } from 'node:timers/promises'
 const mode = readFileSync('mode', 'utf8')
 if (process.argv.slice(2).join(' ') !== '-Xms512M -Xmx2G -jar paper.jar --nogui --nojline') process.exit(6)
 if (mode === 'exit') process.exit(7)
@@ -49,8 +50,9 @@ if (mode === 'waiting') {
   info('Done (1.123s)!')
   info(done + ' trailing text')
 } else info(done)
-if (mode !== 'missing') console.log('second signal')
 if (mode === 'silent') plugins()
+if (mode !== 'missing') console.log('second signal')
+console.log('startup output complete')
 for await (const line of createInterface({ input: process.stdin })) {
   console.log('command: ' + line)
   if (line === 'plugins' && mode !== 'silent') {
@@ -60,13 +62,14 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (line === 'disable') disable()
   if (line === 'stop') {
-    if (mode === 'slow') await new Promise(resolve => setTimeout(resolve, 350))
+    const end = Date.now() + 10000
+    while (existsSync('hold-stop') && Date.now() < end) await sleep(20)
     console.error('stopped')
     process.exit(0)
   }
   if (line === 'report') {
     process.stderr.write('✔ Problems: \x1b[')
-    await new Promise(resolve => setTimeout(resolve, 80))
+    await sleep(80)
     console.error('32m0\x1b[0m | Warnings: 0')
   }
 }
@@ -115,7 +118,9 @@ test('a status poll accepted before Java spawns observes the launch outcome', as
     else process.env.NODE_OPTIONS = options
   })
   process.env.NODE_OPTIONS = '--import=' + pathToFileURL(hook)
-  await assert.rejects(launch({ ...m, java: join(s.dir, 'missing') }, s, ready, deadline()), { code: 1 })
+  await assert.rejects(launch({ ...m, java: join(s.dir, 'missing') }, s, ready, deadline()), {
+    code: 1, message: /ENOENT/,
+  })
   assert.equal((await launch(m, s, ready, deadline())).state, 'running')
 })
 
@@ -154,14 +159,30 @@ test('requires fresh Paper and every plugin signal on each launch and keeps time
   const { s, m } = await fixture(t)
   await launch(m, s, ready, deadline())
   await stop(s, deadline())
+  async function stopAfterStartup(since: number) {
+    const end = deadline()
+    while (!(await logs(s, 20, since)).lines.includes('startup output complete')) {
+      await sleep(Math.min(20, remaining(end)))
+    }
+    const info = await status(s)
+    assert.equal(info.state, 'starting')
+    assert.equal(info.reason, undefined)
+    await stop(s, deadline())
+  }
   for (const mode of ['missing', 'waiting', 'silent']) {
     await writeFile(join(s.server, 'mode'), mode)
     const since = (await status(s)).cursor
-    await assert.rejects(launch(m, s, ready, Date.now() + 700, [demo]), { code: 4 })
-    assert.equal((await status(s)).state, 'starting')
-    const response = await logs(s, 20, since)
-    assert.equal(response.lines.includes('command: plugins'), mode === 'silent')
-    await stop(s, deadline())
+    if (mode === 'silent') {
+      await assert.rejects(launch(m, s, ready, Date.now() + 2000, [demo]), { code: 4 })
+      await stopAfterStartup(since)
+    } else {
+      await Promise.all([
+        assert.rejects(launch(m, s, ready, deadline(), [demo]), { code: 1 }),
+        stopAfterStartup(since),
+      ])
+    }
+    const commands = (await logs(s, 20, since)).lines.filter(line => line.startsWith('command:'))
+    assert.deepEqual(commands, mode === 'silent' ? ['command: plugins', 'command: stop'] : ['command: stop'])
   }
 })
 
@@ -206,10 +227,16 @@ test('reports launch failures, including plugins failing before Done', async t =
 })
 
 test('a timed out stop can be retried and only succeeds after exit', async t => {
-  const { s, m } = await fixture(t, 'slow')
+  const { s, m } = await fixture(t)
   await launch(m, s, ready, deadline())
-  await assert.rejects(stop(s, Date.now() + 100), { code: 4 })
-  assert.equal((await status(s)).state, 'stopping')
+  const hold = join(s.server, 'hold-stop')
+  await writeFile(hold, '')
+  try {
+    await assert.rejects(stop(s, Date.now() + 500), { code: 4 })
+    assert.equal((await status(s)).state, 'stopping')
+  } finally {
+    await rm(hold)
+  }
   assert.equal((await stop(s, deadline())).state, 'stopped')
   assert.deepEqual((await logs(s, 2)).lines, ['command: stop', 'stopped'])
 })
@@ -280,13 +307,14 @@ test('another CLI can manage Java after interruption during launch', async t => 
   const url = new URL('../src/runtime.ts', import.meta.url).href
   const script = `import { launch } from '${url}'; await launch(${JSON.stringify(m)}, ${JSON.stringify(s)}, ['never'], Date.now() + 30000)`
   const cli = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'ignore' })
+  const exit = once(cli, 'exit')
   const end = deadline()
   try {
     while (!(await status(s)).pid) await sleep(Math.min(50, remaining(end)))
   } finally {
-    const exit = once(cli, 'exit')
     cli.kill('SIGKILL')
-    await exit
+    const [, signal] = await exit
+    assert.equal(signal, 'SIGKILL')
   }
   assert.equal((await status(s)).state, 'starting')
   assert.equal((await stop(s, deadline())).state, 'stopped')

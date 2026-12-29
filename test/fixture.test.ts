@@ -4,8 +4,8 @@ import { once } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { test, type TestContext } from 'node:test'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { writeJson, type Session } from '../src/core.ts'
 import { assertFixtureClean } from '../src/fixture.ts'
 
@@ -22,6 +22,7 @@ registerHooks({
         export async function download(m) {
           if (process.env.DELAY) {
             writeFileSync('preparing', '')
+            console.error('preparing')
             await new Promise(resolve => setTimeout(resolve, 10000))
             writeFileSync('late', '')
           }
@@ -41,14 +42,20 @@ const launcher = `
 import { fixture } from '${source}'
 import { readFileSync } from 'node:fs'
 const { m, s } = JSON.parse(readFileSync('args.json'))
+const signals = []
 if (process.env.DENY) {
   const kill = process.kill
+  const now = performance.now.bind(performance)
+  let elapsed = 0
+  performance.now = () => now() + elapsed
   let probes = 0
   process.kill = (pid, signal) => {
     if (pid === -Number(readFileSync('workflow'))) {
+      // Advance the grace period only on probes of the simulated group.
+      if (signal === 0) elapsed += 250
+      else signals.push(signal)
       if (process.env.DENY === 'probe') {
         if (signal === 'SIGTERM') return true
-        if (signal === 'SIGKILL') throw new Error('Escalated despite uncertain ownership')
         if (probes++ === 0) throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' })
         return true
       }
@@ -63,15 +70,16 @@ if (process.env.DENY) {
   }
 }
 try {
-  const deadline = Date.now() + (process.env.TIMEOUT ? 1000 : 15000)
+  const deadline = Date.now() + (process.env.TIMEOUT ? 3000 : 15000)
   console.log(JSON.stringify(await fixture(m, s, ['Tester', process.execPath, 'workflow.mjs'], deadline)))
 } catch (error) {
-  console.log(JSON.stringify({ code: error.code, message: error.message, ...error.details }))
+  console.log(JSON.stringify({ code: error.code, message: error.message, signals, ...error.details }))
 }
 `
 const workflow = `
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { assertFixtureClean } from '${source}'
 const { s } = JSON.parse(readFileSync('args.json'))
@@ -79,14 +87,25 @@ await assertFixtureClean(s)
 writeFileSync('workflow', String(process.pid))
 writeFileSync('env', JSON.stringify([process.env.PLAYTEST_SESSION_ID, process.env.PLAYTEST_FIXTURE_TOKEN]))
 if (process.env.DENY) process.exit(process.env.DENY === 'transient' ? 0 : 7)
-spawn(process.execPath, ['-e', \`
-  const fs = require('node:fs')
+const descendant = spawn(process.execPath, ['resident.mjs'], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+await once(descendant, 'message')
+descendant.disconnect()
+descendant.unref()
+writeFileSync('ready', String(descendant.pid))
+if (process.env.INTERRUPT) {
+  console.error('ready')
+  await sleep(10000)
+}
+`
+// If fixture cleanup fails, the fake processes exit when the test removes their home.
+const resident = `
+import { existsSync } from 'node:fs'
+if (process.send) {
   process.on('SIGTERM', () => {})
-  fs.writeFileSync('ready', String(process.pid))
-  setTimeout(() => fs.writeFileSync('late', ''), 1000)
-\`], { stdio: 'ignore' }).unref()
-while (!existsSync('ready')) await sleep(10)
-if (process.env.INTERRUPT) await sleep(10000)
+  process.send('ready')
+}
+setInterval(() => { if (!existsSync(process.env.HOME)) process.exit(1) }, 100)
+setTimeout(() => process.exit(1), 20000)
 `
 
 async function run(t: TestContext, flags: Record<string, string>) {
@@ -102,37 +121,37 @@ async function run(t: TestContext, flags: Record<string, string>) {
   await writeJson(join(home, 'args.json'), { m, s })
   await writeFile(m.java, `#!/bin/sh
 if [ -n "$QUIT" ]; then
-  sleep 5 &
+  "$NODE" "$HOME/resident.mjs" &
   echo $! > ../client
   exit 1
 fi
 echo $$ > ../client
 mkdir -p .mcpfabric/bridges
 echo '{"player":"Tester"}' > .mcpfabric/bridges/$$.json
-exec sleep 20
+exec "$NODE" "$HOME/resident.mjs"
 `, { mode: 0o700 })
+  await writeFile(join(home, 'resident.mjs'), resident)
   await writeFile(join(home, 'hooks.mjs'), hooks)
   await writeFile(join(home, 'launch.mjs'), launcher)
   await writeFile(join(home, 'workflow.mjs'), workflow)
   const child = spawn(process.execPath, ['--import', './hooks.mjs', 'launch.mjs'], {
-    cwd: home, env: { HOME: home, PATH: process.env.PATH, PLAYTEST_MINECRAFT: home, ...flags }, timeout: 20000,
+    cwd: home, env: { HOME: home, NODE: process.execPath, PATH: process.env.PATH, PLAYTEST_MINECRAFT: home, ...flags },
+    timeout: 20000, killSignal: 'SIGKILL',
   })
   let out = ''
   let err = ''
   child.stdout.on('data', chunk => { out += chunk })
-  child.stderr.on('data', chunk => { err += chunk })
-  const done = once(child, 'close')
-  const file = (path: string) => readFile(join(home, path), 'utf8')
-  if (flags.INTERRUPT) {
-    const until = Date.now() + 6000
-    while (child.exitCode === null && Date.now() < until && !(await readdir(home)).includes(flags.DELAY ? 'preparing' : 'ready')) {
-      await sleep(10)
+  createInterface({ input: child.stderr }).on('line', line => {
+    err += line + '\n'
+    if (flags.INTERRUPT && line === (flags.DELAY ? 'preparing' : 'ready')) {
+      child.kill(flags.INTERRUPT as NodeJS.Signals)
     }
-    child.kill(flags.INTERRUPT as NodeJS.Signals)
-  }
-  const [code] = await done
-  assert.equal(code, 0, out + err)
+  })
+  const file = (path: string) => readFile(join(home, path), 'utf8')
+  const [code, signal] = await once(child, 'close')
+  assert.equal(code, 0, (signal ?? '') + out + err)
   const result = JSON.parse(out)
+  if (!flags.DELAY) gone(Number(await file('client')))
   return { home, s, file, result }
 }
 
@@ -158,8 +177,6 @@ for (const interrupt of ['', 'SIGTERM']) {
     if (interrupt) assert.equal(result.message, 'Interrupted')
     else assert.equal(result.id, s.id)
     gone(Number(await file('ready')))
-    gone(Number(await file('client')))
-    await assert.rejects(file('late'), { code: 'ENOENT' })
     await assertFixtureClean(s)
     await checkStaleWorkflow(f)
   })
@@ -180,7 +197,6 @@ test('a client wrapper exiting before discovery still stops its descendants', as
   const { file, result } = await run(t, { QUIT: '1' })
   assert.match(result.message, /Minecraft closed/)
   assert.equal(result.shutdownConfirmed, true)
-  gone(Number(await file('client')))
   await assert.rejects(file('workflow'), { code: 'ENOENT' })
 })
 
@@ -190,17 +206,16 @@ test('uncertain workflow shutdown preserves the original failure, fences the ses
   assert.equal(result.exitCode, 7, JSON.stringify(result))
   assert.equal(result.shutdownConfirmed, false)
   assert.match(result.cleanupErrors[0], /Cannot signal workflow/)
-  gone(Number(await file('client')))
   assert.equal(JSON.parse(await file('fixture.json')).workflow, Number(await file('workflow')))
   await assert.rejects(assertFixtureClean(s), { code: 3 })
   await checkStaleWorkflow(f)
 })
 
 test('shutdown stays bounded when a workflow group still appears alive after SIGKILL', async t => {
-  const { file, result } = await run(t, { DENY: 'stuck' })
+  const { result } = await run(t, { DENY: 'stuck' })
   assert.equal(result.shutdownConfirmed, false)
   assert.match(result.cleanupErrors[0], /still exists after SIGKILL/)
-  gone(Number(await file('client')))
+  assert.deepEqual(result.signals, ['SIGTERM', 'SIGKILL'])
 })
 
 test('only confirmed group exit clears a transient macOS permission error', async t => {
@@ -211,6 +226,7 @@ test('only confirmed group exit clears a transient macOS permission error', asyn
   const denied = await run(t, { DENY: 'permanent' })
   assert.equal(denied.result.shutdownConfirmed, false)
   assert.match(denied.result.cleanupErrors[0], /Permission denied/)
+  assert.deepEqual(denied.result.signals, ['SIGTERM'])
   await assert.rejects(assertFixtureClean(denied.s), { code: 3 })
 })
 
@@ -218,6 +234,7 @@ test('a denied zero probe suppresses escalation until exit can be confirmed', as
   const { result, s } = await run(t, { DENY: 'probe' })
   assert.equal(result.shutdownConfirmed, false)
   assert.match(result.cleanupErrors[0], /Permission denied on signal 0 to process group/)
+  assert.deepEqual(result.signals, ['SIGTERM'])
   await assert.rejects(assertFixtureClean(s), { code: 3 })
 })
 
@@ -225,6 +242,7 @@ test('workflow deadline cancels pending preparation and cannot start a delayed c
   const { file, result } = await run(t, { DELAY: '1', TIMEOUT: '1' })
   assert.equal(result.code, 4)
   assert.equal(result.shutdownConfirmed, true)
+  assert.equal(await file('preparing'), '')
   await assert.rejects(file('client'), { code: 'ENOENT' })
   await assert.rejects(file('late'), { code: 'ENOENT' })
 })

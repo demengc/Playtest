@@ -9,7 +9,7 @@ import { gunzipSync } from 'node:zlib'
 import { strToU8, zipSync } from 'fflate'
 import { boot, level, overworld } from './paper-fixture.ts'
 import { digest, locked, writeJson } from '../src/core.ts'
-import { select, sessionKey } from '../src/sessions.ts'
+import { select, sessionKey, sessions } from '../src/sessions.ts'
 
 const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url))
 const deadline = () => Date.now() + 10000
@@ -21,7 +21,8 @@ async function fixture(t: TestContext) {
   await mkdir(root)
   function run(code: number, ...args: string[]) {
     const { status, stdout, stderr } = spawnSync(process.execPath, [cli, '--json', ...args], {
-      cwd: home, encoding: 'utf8', env: { PATH: process.env.PATH, PLAYTEST_HOME: home },
+      cwd: home, encoding: 'utf8',
+      env: { PATH: process.env.PATH, PLAYTEST_HOME: home, NODE_COMPILE_CACHE: join(home, 'compile-cache') },
     })
     assert.equal(status, code, stdout + stderr)
     const result = JSON.parse(stdout)
@@ -40,7 +41,7 @@ test('concurrent allocations separate names and worktrees, and IDs survive workt
     select(home, home, 'default', deadline(), { offline: false }),
   ])
   assert.equal(new Set([a.port, b.port, c.port]).size, 3)
-  assert.equal(run(0, 'list').sessions.length, 3)
+  assert.deepEqual(new Set((await sessions(home)).map(s => s.id)), new Set([a.id, b.id, c.id]))
   await assert.rejects(select(home, root, 'gui', deadline(), { offline: false }), { code: 3 })
   await rename(root, root + '-moved')
   assert.equal(run(0, 'status', '--id', a.id).state, 'stopped')
@@ -48,7 +49,7 @@ test('concurrent allocations separate names and worktrees, and IDs survive workt
   run(2, 'destroy', '--id', '../project')
   run(0, 'stop', '--id', a.id)
   assert.equal(run(0, 'destroy', '--id', a.id).destroyed, a.id)
-  assert.equal(run(0, 'list').sessions.length, 2)
+  assert.deepEqual(new Set((await sessions(home)).map(s => s.id)), new Set([b.id, c.id]))
 })
 
 test('pruning is opt-in and refuses missing ownership, incomplete runtime metadata and symlinks', async t => {
@@ -61,9 +62,8 @@ test('pruning is opt-in and refuses missing ownership, incomplete runtime metada
   await symlink(root, join(home, 'sessions', id))
   const prune = ['prune', '--older-than', '0']
   assert.deepEqual(run(0, ...prune).candidates, [safe.id])
-  run(0, 'status', '--id', safe.id)
   assert.deepEqual(run(0, ...prune, '--apply').removed, [safe.id])
-  run(3, 'destroy', '--id', id)
+  assert.match(run(3, 'destroy', '--id', id).error, /Cannot verify Playtest ownership/)
   run(3, 'destroy', '--id', unknown.id)
   assert.equal(await readFile(join(root, 'keep'), 'utf8'), 'personal files')
   assert.equal(run(0, 'status', '--id', unknown.id).state, 'unknown')
@@ -90,10 +90,11 @@ test('lock contention reports no dispatch and the fixture prevents concurrent de
   const preview = run(0, 'prune', '--older-than', '0')
   assert.deepEqual(preview.candidates, [clean.id])
   const applied = run(3, 'prune', '--older-than', '0', '--apply')
-  assert.deepEqual(applied.blocked, preview.blocked)
+  assert.deepEqual(new Set(applied.blocked), new Set(preview.blocked))
   assert.deepEqual(applied.removed, [clean.id])
-  assert.match(JSON.stringify(applied.blocked), /shutdown unconfirmed/)
-  assert.deepEqual(new Set(run(0, 'list').sessions.map((entry: { id: string }) => entry.id)), new Set([s.id, damaged.id]))
+  assert.match(applied.blocked.find((entry: { id: string }) => entry.id === s.id).reason, /shutdown unconfirmed/)
+  assert.match(applied.blocked.find((entry: { id: string }) => entry.id === damaged.id).reason, /interrupted deployment/)
+  assert.deepEqual(new Set((await sessions(home)).map(entry => entry.id)), new Set([s.id, damaged.id]))
   await rm(marker)
   run(0, 'destroy', '--id', s.id)
 })
@@ -142,7 +143,7 @@ test('unsupported Paper pins block launches but allow session inspection and cle
   await writeJson(manifest, { paper, plugin })
   const unsupported = /Unsupported Paper 26\.4\.1 build 93.*26\.4\.1 build 94.*playtest\.json/
   assert.match(run(2, 'start', '--project', root).error, unsupported)
-  assert.deepEqual(run(0, 'list').sessions, [])
+  assert.deepEqual(await sessions(home), [])
 
   const s = await select(home, root, 'default', deadline(), { offline: false })
   const target = ['--id', s.id]
@@ -238,5 +239,5 @@ done
   } finally {
     run(0, 'destroy', ...target)
   }
-  assert.deepEqual(run(0, 'list').sessions, [])
+  assert.deepEqual(await sessions(home), [])
 })

@@ -41,7 +41,6 @@ async function fixture(t: TestContext) {
     for await (const chunk of req) body += chunk
     const rpc = JSON.parse(body)
     calls.push(rpc)
-    if (rpc.method === 'events.getRecent') started.resolve()
     if (behavior.redirect && calls.length === 1) return res.writeHead(307, { location: '/rpc' }).end()
     if (rpc.method === 'session.join') Object.assign(screen, { inWorld: true, canJoin: false, screen: 'none' })
     if (rpc.method === 'chat.send' && behavior.switchAfterChat) info.worldId = 'mp:other'
@@ -52,6 +51,7 @@ async function fixture(t: TestContext) {
       'events.getRecent': { lastId: 1, events: [] },
     }
     res.end(JSON.stringify({ ok: true, result: results[rpc.method] ?? {} }))
+    if (rpc.method === 'container.state') started.resolve()
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -113,12 +113,12 @@ test('join sends no credentials when discovery disagrees with the configured por
   const { home, client, run, target, calls, screen, config } = await fixture(t)
   Object.assign(screen, { inWorld: false, canJoin: true, screen: 'disconnected' })
   await writeJson(client.config, { ...config, port: config.port - 1 })
-  await assert.rejects(run('join'), { code: 3 })
+  await assert.rejects(run('join'), { code: 3, message: /configured loopback host and port/ })
   assert.deepEqual(calls, [])
   await writeJson(client.config, config)
   client.discovery = join(home, process.ppid + '.json')
   await writeJson(client.discovery, { ...target, pid: process.ppid })
-  await assert.rejects(run('join'), { code: 3 })
+  await assert.rejects(run('join'), { code: 3, message: /Cannot verify MCPFabric listener/ })
   assert.deepEqual(calls, [])
 })
 
@@ -132,11 +132,13 @@ test('only joins by explicit ID, verifies live player and world, leaves through 
   await run('join')
   assert.deepEqual(calls.filter(c => c.method === 'session.join'), [{ method: 'session.join', params: { worldId } }])
   info.player = 'Other'
-  await assert.rejects(run('leave'), { code: 3 })
+  await assert.rejects(run('leave'), { code: 3, details: { expectedWorldId: worldId } })
+  assert.deepEqual(commands, [])
   info.player = name
   s.port++
-  await assert.rejects(run('chat', ['/list']), { code: 3 })
-  await assert.rejects(run('join'), { code: 3 })
+  const mismatch = { code: 3, message: 'Expected ' + name + ' on 127.0.0.1:' + s.port }
+  await assert.rejects(run('chat', ['/list']), mismatch)
+  await assert.rejects(run('join'), mismatch)
   assert.ok(!calls.some(c => c.method === 'chat.send'))
   s.port--
   assert.equal((await run('leave')).inWorld, false)
@@ -207,11 +209,13 @@ test('runner keeps failure context and screenshots', async t => {
   assert.equal(failure.code, 1)
   const report = JSON.parse(await readFile(String(failure.details.report), 'utf8'))
   const files: string[] = report.results[0].attempts[0].artifacts
-  assert.equal(files.length, 2)
-  for (const path of files) {
-    assert.ok(path.startsWith(String(failure.details.artifacts)))
-    assert.ok((await readFile(path)).length)
-  }
+  const dir = dirname(files[0])
+  assert.ok(dir.startsWith(failure.details.artifacts + '/'))
+  assert.deepEqual(files.sort(), [join(dir, 'context.json'), join(dir, 'screenshot.jpg')])
+  const context = JSON.parse(await readFile(files[0], 'utf8'))
+  assert.equal(context.test, 'failure')
+  assert.equal(context.screen.inWorld, true)
+  assert.equal(await readFile(files[1], 'utf8'), 'test')
 })
 
 test('concurrent scenario calls recheck identity after the prior action completes', async t => {
@@ -219,7 +223,7 @@ test('concurrent scenario calls recheck identity after the prior action complete
   const file = join(home, 'concurrent.mctest.js')
   behavior.switchAfterChat = true
   await writeFile(file, 'test("switch", async () => { await Promise.all([mc.send_chat({ message: "one" }), mc.send_chat({ message: "two" })]) })')
-  await assert.rejects(run('test', [file]), { code: 3 })
+  await assert.rejects(run('test', [file]), { code: 3, message: /Expected FixturePlayer/ })
   assert.deepEqual(calls.slice(calls.findIndex(c => c.method === 'chat.send')), [
     { method: 'chat.send', params: { message: 'one' } }, { method: 'session.info', params: {} },
   ])
@@ -229,19 +233,30 @@ test('a scenario cannot bypass the world guard even by catching the error', asyn
   const { run, home, calls } = await fixture(t)
   const file = join(home, 'rejoin.mctest.js')
   await writeFile(file, 'test("rejoin", async () => { try { await mc.join_world({ worldId: "mp:other" }) } catch {} })')
-  await assert.rejects(run('test', [file]), { code: 3 })
+  await assert.rejects(run('test', [file]), { code: 3, message: /cannot switch worlds/ })
   assert.ok(!calls.some(c => c.method === 'session.join'))
 })
 
-test('client lock spans scenario sleep and is released on the absolute deadline', async t => {
+test('client lock spans scenario sleep and is released on the absolute deadline', { timeout: 8000 }, async t => {
   const { run, home, calls, started } = await fixture(t)
   const file = join(home, 'sleep.mctest.js')
-  await writeFile(file, 'test("sleep", async () => { await mc.sleep(5000); await mc.send_chat({ message: "late" }) })')
-  const pending = assert.rejects(run('test', [file], 1200), { code: 4 })
-  await Promise.race([started, pending])
-  assert.ok(calls.some(c => c.method === 'events.getRecent'))
-  await assert.rejects(run('chat', ['concurrent'], 200), { code: 4 })
-  await pending
+  await writeFile(file, `test("sleep", async () => {
+    await mc.container_state()
+    await mc.sleep(10000)
+    await mc.send_chat({ message: "late" })
+  })`)
+  // Advance the parent deadline only after the guest reaches its first action.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const pending = assert.rejects(run('test', [file], 5000), { code: 4, message: /Player operation timed out/ })
+  try {
+    await Promise.race([started, pending])
+    assert.ok(calls.some(c => c.method === 'container.state'))
+    await assert.rejects(run('chat', ['concurrent'], 200), { code: 4, message: /waiting for lock: client:/ })
+  } finally {
+    t.mock.timers.tick(5000)
+    await pending
+    t.mock.timers.reset()
+  }
   assert.ok(!calls.some(c => c.method === 'chat.send'))
   assert.equal((await run('status')).inWorld, true)
 })

@@ -1,3 +1,30 @@
+// Expire the Node helper's timer only once the fake Java or build script is running.
+export const triggerTimeout = 'echo running > "$0.timeout"; sleep 2; echo finished > "$0.timeout"'
+
+export async function withTimeoutMarker(script: string, run: (deadline: number) => Promise<unknown>) {
+  const timeout = 5000
+  const hook = `
+    import { unwatchFile, watchFile } from 'node:fs'
+    import { mock } from 'node:test'
+    setTimeout(() => process.exit(1), 15000).unref()
+    mock.timers.enable({ apis: ['setTimeout'] })
+    const marker = ${JSON.stringify(script + '.timeout')}
+    watchFile(marker, { interval: 10, persistent: false }, stat => {
+      if (!stat.size) return
+      unwatchFile(marker)
+      mock.timers.tick(${timeout})
+    })
+  `
+  const previous = process.env.NODE_OPTIONS
+  process.env.NODE_OPTIONS = [previous, '--import=data:text/javascript,' + encodeURIComponent(hook)].filter(Boolean).join(' ')
+  try {
+    await run(Date.now() + timeout)
+  } finally {
+    if (previous === undefined) delete process.env.NODE_OPTIONS
+    else process.env.NODE_OPTIONS = previous
+  }
+}
+
 // Paper 26.4.1 stores a four-int UUID in compressed NBT.
 export const metadata = Buffer.from(
   '0a000003000b4461746156657273696f6e000014150a0004646174610b00047575696400000004' +

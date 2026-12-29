@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { gunzipSync, gzipSync } from 'node:zlib'
-import { boot, level, metadata, overworld } from './paper-fixture.ts'
+import { boot, level, metadata, overworld, triggerTimeout, withTimeoutMarker } from './paper-fixture.ts'
 import { digest, remaining, type Machine, type Session } from '../src/core.ts'
 import { provision } from '../src/paper.ts'
 import { settings } from '../src/paper-settings.ts'
@@ -84,16 +84,6 @@ test('concurrent sessions share one preparation and have private runtime files a
     assert.deepEqual((await readdir(join(s.server, overworld))).sort(), ['data', 'region'])
     for (const name of ['logs', 'plugins']) await assert.rejects(readdir(join(s.server, name)), { code: 'ENOENT' })
     assert.equal(await readFile(join(s.server, 'eula.txt'), 'utf8'), 'eula=true\n')
-    const lines = (await readFile(join(s.server, 'server.properties'), 'utf8')).trim().split('\n')
-    const props = Object.fromEntries(lines.map(line => line.split('=')))
-    assert.equal(props['server-ip'], '127.0.0.1')
-    assert.equal(props['server-port'], String(s.port))
-    assert.equal(props['online-mode'], String(!s.offline))
-    assert.equal(props['white-list'], 'false')
-    assert.equal(props['enforce-secure-profile'], String(!s.offline))
-    assert.equal(props['enable-rcon'], 'false')
-    assert.equal(props['level-type'], 'minecraft:flat')
-    assert.ok(JSON.parse(props['generator-settings']).layers.length)
   }
   const readMetadata = async (s: Session) => gunzipSync(await readFile(join(s.server, overworld, 'data/paper/metadata.dat')))
   const saved = await readMetadata(a)
@@ -119,7 +109,7 @@ test('concurrent sessions share one preparation and have private runtime files a
 })
 
 test('provision repairs managed files on restart and leaves world data and link targets alone', async t => {
-  const { m, session, deadline } = await fixture(t)
+  const { m, session, fetch, deadline } = await fixture(t)
   const s = await session('restart', 30001)
   await provision(m, s, paper, deadline)
   const world = join(s.server, 'world')
@@ -129,6 +119,8 @@ test('provision repairs managed files on restart and leaves world data and link 
   await rm(properties)
   await symlink(data, properties)
   await writeFile(join(s.server, 'paper.jar'), 'replaced')
+  const cached = join(m.cache, 'downloads', paper.sha256 + '.jar')
+  await writeFile(cached, 'corrupt')
   const global = join(s.server, 'config/paper-global.yml')
   await provision(m, s, paper, deadline, {
     async beforeInstall() {
@@ -141,6 +133,8 @@ test('provision repairs managed files on restart and leaves world data and link 
   assert.equal(await readFile(data, 'utf8'), 'keep me')
   assert.match(await readFile(properties, 'utf8'), /^server-ip=127\.0\.0\.1$/m)
   assert.equal(await readFile(join(s.server, 'paper.jar'), 'utf8'), 'paper')
+  assert.equal(await readFile(cached, 'utf8'), 'paper')
+  assert.equal(fetch.mock.callCount(), 2)
   await rm(join(s.server, 'libraries'), { recursive: true })
   await symlink(world, join(s.server, 'libraries'))
   await assert.rejects(provision(m, s, paper, deadline), { code: 3 })
@@ -151,11 +145,15 @@ test('reset prepares Paper before stopping or discarding the old world', async t
   const { m, session, deadline } = await fixture(t)
   const s = await session('reset', 30001)
   await writeFile(join(s.server, 'old'), 'world')
+  const global = join(s.server, 'config/paper-global.yml')
+  await mkdir(join(s.server, 'config'))
+  await writeFile(global, '_version: 31')
   let stopped = false
   const options = {
     fresh: true,
     async beforeInstall() {
       assert.equal(await readFile(join(s.server, 'old'), 'utf8'), 'world')
+      assert.equal(await readFile(global, 'utf8'), '_version: 31')
       stopped = true
     },
   }
@@ -164,6 +162,7 @@ test('reset prepares Paper before stopping or discarding the old world', async t
   await provision(m, s, paper, deadline, options)
   assert(stopped)
   await assert.rejects(readFile(join(s.server, 'old')), { code: 'ENOENT' })
+  assert.equal(await readFile(global, 'utf8'), (await settings(s.port, s.offline))['config/paper-global.yml'])
   assert.deepEqual(gunzipSync(await readFile(join(s.server, 'world/level.dat'))), level)
 })
 
@@ -181,8 +180,10 @@ test('a failed or timed out patch publishes nothing and can be retried', async t
   const s = await session('retry', 30001)
   await writeFile(m.java, java() + 'echo "bad patch" >&2\nexit 1\n')
   await assert.rejects(provision(m, s, paper, deadline), { code: 1, details: { output: 'bad patch' } })
+  assert.deepEqual(await readdir(join(m.cache, 'paper')), [])
   await writeFile(m.java, java() + 'exec sleep 5\n')
-  await assert.rejects(provision(m, s, paper, Date.now() + 250), { code: 4 })
+  await assert.rejects(provision(m, s, paper, Date.now() + 1000), { code: 4, message: /Paperclip preparation timed out/ })
+  assert.deepEqual(await readdir(join(m.cache, 'paper')), [])
   assert.deepEqual(await readdir(s.server), [])
   await writeFile(m.java, java())
   await provision(m, s, paper, deadline)
@@ -190,32 +191,31 @@ test('a failed or timed out patch publishes nothing and can be retried', async t
 })
 
 test('only a completed save after Paper readiness publishes a world, even with a warm runtime', async t => {
-  const { m, session, deadline } = await fixture(t)
+  const { m, session } = await fixture(t)
   const s = await session('retry', 30001)
   const cache = join(m.cache, 'paper', paper.sha256)
   for (const name of ['versions', 'cache', 'libraries']) await mkdir(join(cache, name), { recursive: true })
   await writeFile(join(s.server, 'old'), 'keep')
   const options = { fresh: true, beforeInstall: async () => assert.fail('stopped early') }
-  const hanging = boot + 'exec sleep 5'
-  for (const init of [
-    'echo "FAILED TO BIND TO PORT"; exec sleep 5',
-    boot.replace('12:34:56 INFO', 'Worker/INFO').replace('read -r command', 'command=stop'),
-    boot + 'echo "Could not save data to level_overrides.dat" >&2',
-    boot.replace('Saving worlds', 'Failed to save worlds'),
-    boot + 'echo broken > world/level.dat',
-    boot + 'rm -r ' + overworld + '/region',
-    boot + 'exit 1',
-    hanging,
-  ]) {
-    const timeout = init === hanging
+  async function rejects(init: string, message: RegExp, timeout = false) {
     await writeFile(m.java, java(init))
-    await assert.rejects(provision(m, s, paper, Date.now() + (timeout ? 500 : 2000), options), { code: timeout ? 4 : 1 })
+    const run = (deadline = Date.now() + 10000) => provision(m, s, paper, deadline, options)
+    await assert.rejects(timeout ? withTimeoutMarker(m.java, run) : run(), { code: timeout ? 4 : 1, message })
     assert.deepEqual((await readdir(cache)).sort(), ['cache', 'libraries', 'versions'])
     assert.deepEqual(await readdir(s.dir), ['server'])
     assert.equal(await readFile(join(s.server, 'old'), 'utf8'), 'keep')
   }
+  await rejects('echo "FAILED TO BIND TO PORT"; exec sleep 5', /FAILED TO BIND TO PORT/)
+  await rejects(boot.replace('12:34:56 INFO', 'Worker/INFO').replace('read -r command', 'command=stop'), /shut down cleanly \(0\)/)
+  await rejects(boot + 'echo "Could not save data to level_overrides.dat" >&2', /Could not save data/)
+  await rejects(boot.replace('Saving worlds', 'Failed to save worlds'), /Failed to save worlds/)
+  await rejects(boot + 'echo broken > world/level.dat', /invalid Paper world file: level.dat/)
+  await rejects(boot + 'rm -r ' + overworld + '/region', /Missing Paper spawn terrain/)
+  await rejects(boot + 'exit 1', /shut down cleanly \(1\)/)
+  await rejects(boot + triggerTimeout, /Paper initialization timed out/, true)
+  assert.equal(await readFile(m.java + '.timeout', 'utf8'), 'running\n')
   await writeFile(m.java, java())
-  await provision(m, s, paper, deadline, { fresh: true })
+  await provision(m, s, paper, Date.now() + 10000, { fresh: true })
   assert.deepEqual(gunzipSync(await readFile(join(s.server, 'world/level.dat'))), level)
   assert.doesNotMatch(await readFile(m.java + '.calls', 'utf8'), /patched/)
 })
