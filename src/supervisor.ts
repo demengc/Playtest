@@ -55,15 +55,19 @@ export function reader(fd: number, cursor: number, raw = false) {
   }
 }
 
-const startupFailures = [
+export function paperArgs(jar = 'paper.jar') {
+  return ['-Xms512M', '-Xmx2G', '-jar', jar, '--nogui', '--nojline']
+}
+
+export const startupFailures = [
   /FAILED TO BIND TO PORT|Failed to start the minecraft server|Encountered an unexpected exception/i,
   /Error occurred (?:\(in the plugin loader\) )?while (?:enabling|loading|initializing)/i,
   /Could not load (?:plugin|'plugins)|Error loading plugin|Failed to enable|Failed to load plugin/i,
   /You need to agree to the EULA/i,
 ]
 
-const paperInfo = /^(?:\[\d\d:\d\d:\d\d INFO\]|(?:\[\d\d:\d\d:\d\d\] )?\[Server thread\/INFO\]): (.*)$/
-const paperDone = /^Done \(\d+(?:\.\d+)?s\)! For help, type "help"$/
+export const paperInfo = /^(?:\[\d\d:\d\d:\d\d INFO\]|(?:\[\d\d:\d\d:\d\d\] )?\[Server thread\/INFO\]): (.*)$/
+export const paperDone = /^Done \(\d+(?:\.\d+)?s\)! For help, type "help"$/
 
 function pluginList(names: string[]) {
   const missing = new Set(names)
@@ -210,7 +214,7 @@ async function supervise({ s, java, token, ready, plugins, deadline }: Start) {
     // If killed between spawn and recording the PID, leave a durable fence.
     await record({ phase: 'spawning' })
     remaining(deadline)
-    const child = spawn(java, ['-Xms512M', '-Xmx2G', '-jar', 'paper.jar', '--nogui', '--nojline'], {
+    const child = spawn(java, paperArgs(), {
       cwd: s.server, stdio: ['pipe', fd, fd],
     })
     exited = new Promise<string>(resolve => {

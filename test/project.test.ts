@@ -12,7 +12,7 @@ import { zipSync } from 'fflate'
 import { digest, remaining, type Machine, type Session } from '../src/core.ts'
 import { install, project, stage, verifyInstalled } from '../src/project.ts'
 
-const paper = { version: '26.4.1', build: 93, sha256: 'a'.repeat(64) }
+const paper = { version: '26.4.1', build: 94, sha256: 'a'.repeat(64) }
 const plugin = { name: 'Demo', build: ['./gradlew', ':plugin:jar'], artifact: 'target/Demo-*.jar' }
 const config = { paper, plugin }
 

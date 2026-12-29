@@ -171,7 +171,7 @@ test('CLI uses the installed runner, repeatable params, clean JSON and only the 
   await writeFile(join(s.server, 'plugins/Demo.jar'), 'demo')
   await writeJson(join(s.dir, 'release.json'), {
     plugins: [{ name: 'Demo', version: '1', sha256: digest('demo') }],
-    paper: { version: '26.4.1', build: 93, sha256: digest('paper') }, ready: [],
+    paper: { version: '26.4.1', build: 94, sha256: digest('paper') }, ready: [],
   })
   await writeFile(join(home, 'a.mctest.js'), 'test("params", () => { expect(params.a).toBe("b=c"); expect(params.d).toBe("e") })')
   await writeFile(join(home, 'b.mctest.js'), 'test("menu", async () => { console.log("guest"); expect((await mc.container_state()).title).toBe("Rewards") })')

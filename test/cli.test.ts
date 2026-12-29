@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { gunzipSync } from 'node:zlib'
 import { strToU8, zipSync } from 'fflate'
+import { boot, level, overworld } from './paper-fixture.ts'
 import { digest, locked, writeJson } from '../src/core.ts'
 import { select, sessionKey } from '../src/sessions.ts'
 
@@ -131,12 +133,45 @@ test('a damaged release is isolated in list and blocks writes over an unversione
   assert.equal(await readFile(join(a.server, 'world'), 'utf8'), 'original')
 })
 
+test('unsupported Paper pins block launches but allow session inspection and cleanup', async t => {
+  const { home, root, run } = await fixture(t)
+  await writeJson(join(home, 'config.json'), { eula: true })
+  const paper = { version: '26.4.1', build: 93, sha256: digest('old-paper') }
+  const plugin = { name: 'Demo', build: ['unused'], artifact: 'demo.jar' }
+  const manifest = join(root, 'playtest.json')
+  await writeJson(manifest, { paper, plugin })
+  const unsupported = /Unsupported Paper 26\.4\.1 build 93.*26\.4\.1 build 94.*playtest\.json/
+  assert.match(run(2, 'start', '--project', root).error, unsupported)
+  assert.deepEqual(run(0, 'list').sessions, [])
+
+  const s = await select(home, root, 'default', deadline(), { offline: false })
+  const target = ['--id', s.id]
+  await mkdir(join(s.server, 'plugins'), { recursive: true })
+  await writeFile(join(s.server, 'plugins/Demo.jar'), 'demo')
+  await writeJson(join(s.dir, 'release.json'), {
+    paper, plugins: [{ name: 'Demo', version: '1', sha256: digest('demo') }], ready: [],
+  })
+  assert.match(run(2, 'reset', ...target).error, unsupported)
+  await writeJson(manifest, { paper: { ...paper, build: 94, sha256: digest('new-paper') }, plugin })
+  assert.match(run(2, 'start', '--project', root).error, unsupported)
+  assert.match(run(2, 'restart', ...target).error, unsupported)
+  assert.match(run(2, 'deploy', ...target).error, unsupported)
+  assert.deepEqual(run(0, 'status', ...target).paper, paper)
+  assert.equal(run(0, 'stop', ...target).state, 'stopped')
+  assert.equal(run(0, 'destroy', ...target).destroyed, s.id)
+})
+
 test('CLI claims one session, waits for plugins, preserves data on deploy and recovers with reset', async t => {
   const { home, root, run } = await fixture(t)
   const java = join(home, 'fake-java')
   await writeFile(java, `#!/bin/sh
 if [ "$1" = "-Dpaperclip.patchonly=true" ]; then mkdir cache versions libraries; exit; fi
 info() { echo "[12:34:56 INFO]: $1"; }
+if [ ! -f plugins/Demo.jar ]; then
+  set -eu
+${boot}
+  exit
+fi
 if [ -f replacement ]; then mv replacement plugins/Demo.jar; fi
 info "[Demo] Enabling Demo v$(cat "$0.version")"
 info 'Done (0.42s)! For help, type "help"'
@@ -155,7 +190,7 @@ done
   await mkdir(downloads, { recursive: true })
   await writeFile(join(downloads, sha256 + '.jar'), 'fake-paper')
   await writeJson(join(root, 'playtest.json'), {
-    paper: { version: '26.4.1', build: 93, sha256 },
+    paper: { version: '26.4.1', build: 94, sha256 },
     plugin: { name: 'Demo', build: ['/usr/bin/true'], artifact: 'demo.jar' },
     ready: ['Demo storage available'],
   })
@@ -171,7 +206,13 @@ done
     assert.equal(s.state, 'running')
     assert.match(run(3, ...start).error, /already exists/)
     assert.equal(run(0, 'console', 'ping', '--expect', 'pong', ...target).dispatched, true)
-    const world = join(s.server, 'world')
+    const world = join(s.server, 'world/level.dat')
+    const data = join(s.server, 'plugins/Demo/data')
+    const metadata = join(s.server, overworld, 'data/paper/metadata.dat')
+    const identity = await readFile(metadata)
+    assert.deepEqual(gunzipSync(await readFile(world)), level)
+    await mkdir(join(s.server, 'plugins/Demo'))
+    await writeFile(data, 'plugin data')
     await writeFile(world, 'keep')
     await build('2')
     assert.equal(run(0, 'restart', ...target).plugins[0].version, '1')
@@ -182,11 +223,16 @@ done
     assert.equal(run(3, 'console', 'ping', ...target).dispatched, false)
     await writeFile(version, '2')
     assert.equal(run(0, 'deploy', ...target).plugins[0].version, '2')
+    assert.equal(await readFile(data, 'utf8'), 'plugin data')
+    assert.deepEqual(await readFile(metadata), identity)
     await rm(join(s.dir, 'release.json'))
     run(3, 'deploy', ...target)
     assert.equal(await readFile(world, 'utf8'), 'keep')
     assert.equal(run(0, 'reset', ...target).state, 'running')
-    await assert.rejects(readFile(world), { code: 'ENOENT' })
+    assert.deepEqual(gunzipSync(await readFile(world)), level)
+    assert.notDeepEqual(await readFile(metadata), identity)
+    await assert.rejects(readFile(data), { code: 'ENOENT' })
+    assert.equal(await readFile(java + '.calls', 'utf8'), 'initialized\n')
     run(0, 'stop', ...target)
     assert.equal(run(0, 'status', ...target).state, 'stopped')
   } finally {

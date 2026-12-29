@@ -51,8 +51,8 @@ Commit `playtest.json` at the plugin’s build root. Adapt the name, build comma
 {
   "paper": {
     "version": "26.4.1",
-    "build": 93,
-    "sha256": "ba670a4a7c901911a4c54a5ac234c20428db3ea5c50bacb11ca2c5d614f12d5f"
+    "build": 94,
+    "sha256": "63ed116cc87ad2741044ee235b12f1bbcceddbf5699dfbfda6b528e2acf64010"
   },
   "plugin": {
     "name": "Rewards",
@@ -64,7 +64,7 @@ Commit `playtest.json` at the plugin’s build root. Adapt the name, build comma
 
 | Field | What to supply |
 | --- | --- |
-| `paper` | Pin a [Paper build](https://fill.papermc.io/v3/projects/paper/versions/26.4.1/builds/93) and its `downloads["server:default"].checksums.sha256`. Use a fresh session when changing builds. |
+| `paper` | Use the exact [Paper 26.4.1 build 94](https://fill.papermc.io/v3/projects/paper/versions/26.4.1/builds/94) pin and SHA-256 above. To upgrade, update the pin and start a new session or run `playtest reset` to discard existing server data. |
 | `plugin.name` | Exact name from `plugin.yml` or `paper-plugin.yml`. |
 | `plugin.build` | Executable and arguments, without a shell. For Maven use `["./mvnw", "package"]`. |
 | `plugin.artifact` | Relative path or glob matching one JAR inside the project, such as `target/Rewards-1.0.jar`. |
@@ -72,6 +72,8 @@ Commit `playtest.json` at the plugin’s build root. Adapt the name, build comma
 | `ready` | Optional array of literal log messages for delayed initialization. Use a distinctive success message like `["[Rewards] Storage initialized successfully"]`. A substring like `ready` also matches `not ready`. |
 
 Playtest checks plugin identities and dependencies, verifies downloads and copies the runtime into each session. Build commands, plugins and tests run with your user permissions. Use trusted code.
+
+Playtest boots Paper once without plugins to cache a flat Overworld. New sessions and `reset` get private copies with the Nether and End disabled. See [Paper settings and plugin limitations](docs/paper.md).
 
 ## Manage sessions
 

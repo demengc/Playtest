@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { Failure, locked, readJson, remaining, writeJson, type Machine, type Release, type Session } from './core.ts'
 import { byId, projectRoot, removeSession, select, sessionKey, sessions } from './sessions.ts'
 import { provision } from './paper.ts'
+import { requireSupportedPaper } from './paper-settings.ts'
 import { project, stage, install, verifyInstalled, releaseSchema } from './project.ts'
 import { status, launch, stop, consoleCommand, logs } from './runtime.ts'
 import { assertFixtureClean, fixture } from './fixture.ts'
@@ -51,7 +52,10 @@ async function describe(s: Session) {
 }
 
 async function checkRunning(s: Session) {
-  if ((await describe(s)).state !== 'running') throw new Failure(3, 'Start the server first')
+  const info = await describe(s)
+  if (info.state !== 'running' || !info.paper) throw new Failure(3, 'Start the server first')
+  requireSupportedPaper(info.paper)
+  return info
 }
 
 function withoutClient<T>(m: Machine, id: string, deadline: number, action: () => Promise<T>) {
@@ -117,8 +121,9 @@ async function run(m: Machine, s: Session, cmd: Command) {
   if (!m.eula) throw new Failure(2, 'If you accept the Minecraft EULA, set PLAYTEST_EULA=true or enable eula in config.json')
   const state = (await status(s)).state
   if (state !== 'stopped' && state !== 'running') throw new Failure(3, 'Session is ' + state + '. Check status and logs.')
-  if (command === 'start' && state === 'running') return describe(s)
+  if (command === 'start' && state === 'running') return checkRunning(s)
   let next = command === 'reset' ? undefined : await release(s)
+  if (next) requireSupportedPaper(next.paper)
   if (command === 'restart') {
     if (!next) throw new Failure(3, 'Nothing deployed. Run start first.')
     await verifyInstalled(s, next.plugins)

@@ -8,6 +8,7 @@ import { isScalar, parseDocument } from 'yaml'
 import { z } from 'zod'
 import { digest, directory, Failure, readJson, remaining, type Machine, type Plugin, type Project, type Session } from './core.ts'
 import { download } from './download.ts'
+import { requireSupportedPaper } from './paper-settings.ts'
 
 const name = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/)
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/)
@@ -46,6 +47,7 @@ export async function project(root: string): Promise<Project> {
   })
   const result = configSchema.safeParse(data)
   if (!result.success) throw new Failure(2, path + '\n' + z.prettifyError(result.error))
+  requireSupportedPaper(result.data.paper)
   const { plugin, dependencies } = result.data
   const names = [plugin, ...dependencies].map(p => p.name.toLowerCase())
   if (new Set(names).size !== names.length) throw new Failure(2, 'Duplicate plugin name in ' + path)
