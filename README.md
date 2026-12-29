@@ -124,4 +124,6 @@ Use `playtest logs --since BYTE` with the command’s `since` offset or the prec
 | `PLAYTEST_HOME` | Relocates settings, sessions and locks. Use the same home for concurrent agents. |
 | `PLAYTEST_EULA=true` | Records acceptance for the current environment only. |
 
-From the Playtest checkout, run `pnpm run check` and `pnpm test`. The suite uses temporary directories, fake Java processes and local mock bridges.
+From a fresh Playtest checkout, run `pnpm install --frozen-lockfile` or use the [installer](#install). Run `pnpm run check` and `pnpm test`. The suite uses temporary directories, fake Java processes and local mock bridges.
+
+CI checks pull requests and pushes to `main` on Linux with Node.js 24.19.0 and macOS with Node.js 24.x. Both jobs install the CLI and skills in a clean home, run `playtest list --json`, type-check and run the full suite.

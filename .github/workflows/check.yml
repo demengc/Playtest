@@ -1,6 +1,13 @@
 name: Playtest checks
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -10,8 +17,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
-        node: ['24.19.0', '24.x']
+        include:
+          - os: ubuntu-latest
+            node: '24.19.0'
+          - os: macos-latest
+            node: '24.x'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -24,7 +34,8 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - name: Install into a clean home
         run: |
-          export HOME="$(mktemp -d)"
+          HOME="$(mktemp -d)"
+          export HOME
           bash scripts/install.sh --skills
           "$HOME/.local/bin/playtest" list --json
       - run: pnpm run check
